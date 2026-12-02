@@ -1,0 +1,8 @@
+.git
+.github
+.env
+.env.*
+*.exe
+gateway
+coverage.out
+coverage.html
