@@ -20,11 +20,15 @@ import (
 
 	"github.com/77taibai/openwebui-gateway/internal/config"
 	"github.com/77taibai/openwebui-gateway/internal/dotenv"
+	"github.com/77taibai/openwebui-gateway/internal/envx"
 	"github.com/77taibai/openwebui-gateway/internal/orchestrate"
 	"github.com/77taibai/openwebui-gateway/internal/owui"
 	"github.com/77taibai/openwebui-gateway/internal/provider"
 	"github.com/77taibai/openwebui-gateway/internal/provider/sensenova"
+	"github.com/77taibai/openwebui-gateway/internal/provider/siliconflow"
 	"github.com/77taibai/openwebui-gateway/internal/provider/tinyfish"
+	"github.com/77taibai/openwebui-gateway/internal/queue"
+	"github.com/77taibai/openwebui-gateway/internal/ratelimit"
 )
 
 // gatewayName is the binary name and the prefix of every environment variable.
@@ -176,6 +180,19 @@ func run() error {
 		ImageTimeout: cfg.ImageTimeout,
 	}, log)
 
+	// Embeddings bypass the orchestrator: the upstream is rate limited per
+	// account, so a single provider sits behind a shared queue instead of a
+	// fallback chain.
+	embedder, dispatcher, err := buildEmbeddings(cfg, reader, log)
+	if err != nil {
+		return err
+	}
+	if dispatcher != nil {
+		// Stop the queue after the HTTP server drains, so in-flight requests
+		// can still finish.
+		defer dispatcher.Close()
+	}
+
 	service := owui.NewService(orch.Search, orch.Fetch)
 	handler := owui.NewHandler(service, service, owui.Options{
 		APIKeys:             cfg.APIKeys,
@@ -188,14 +205,19 @@ func run() error {
 		MaxImageBytes:       cfg.MaxImageBytes,
 		MaxEditImages:       cfg.MaxEditImages,
 		ImageModels:         cfg.ImageModels,
+		MaxEmbeddingInputs:  cfg.EmbeddingMaxInputs,
 		Log:                 log,
 	})
 	if len(imageSources) > 0 {
 		handler.WithImages(owui.NewImageService(imageOrch.Generate, imageOrch.Edit))
 	}
+	if embedder != nil {
+		handler.WithEmbeddings(embedder, cfg.EmbeddingModel)
+	}
 
 	mux := handler.Routes(config.SearchPath, config.FetchPath, config.HealthPath)
 	handler.ImageRoutes(mux)
+	handler.EmbeddingRoutes(mux)
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -203,7 +225,9 @@ func run() error {
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		// Fetch calls can wait on several upstream batches, so the write
-		// timeout stays above the per-source fetch budget.
+		// timeout stays above the per-source fetch budget. The embeddings
+		// handler clears its own deadline, because a request may legitimately
+		// wait in the rate-limit queue for longer than any fixed budget.
 		WriteTimeout: cfg.FetchTimeout + 30*time.Second,
 		IdleTimeout:  120 * time.Second,
 		ErrorLog:     slog.NewLogLogger(log.Handler(), slog.LevelWarn),
@@ -218,6 +242,87 @@ func run() error {
 	return serve(srv, log)
 }
 
+// buildEmbeddings wires the SiliconFlow provider behind a shared rate limiter
+// and queue.
+//
+// Both return values are nil when no embedding source is configured, which
+// leaves the endpoints disabled.
+func buildEmbeddings(cfg config.Config, reader *envx.Reader, log *slog.Logger) (owui.Embedder, *queue.Dispatcher, error) {
+	if len(cfg.EmbeddingSources) == 0 {
+		return nil, nil, nil
+	}
+	if len(cfg.EmbeddingSources) > 1 {
+		// The budget is per account, so a second upstream would share the same
+		// limit and only make the queue's accounting wrong.
+		return nil, nil, fmt.Errorf(
+			"GATEWAY_EMBEDDING_SOURCES must list exactly one source, got %v",
+			cfg.EmbeddingSources,
+		)
+	}
+
+	name := cfg.EmbeddingSources[0]
+	if name != siliconflow.Name {
+		return nil, nil, fmt.Errorf(
+			"unknown embedding source %q (available: %s)",
+			name, siliconflow.Name,
+		)
+	}
+
+	built, err := siliconflow.New(config.Scoped(reader, name))
+	if err != nil {
+		return nil, nil, err
+	}
+	embed, ok := built.(provider.Embedder)
+	if !ok {
+		return nil, nil, fmt.Errorf("embedding source %q does not implement embeddings", name)
+	}
+
+	limit := ratelimit.New(cfg.EmbeddingRPM, cfg.EmbeddingTPM)
+	dispatcher := queue.New(limit, queue.Options{
+		Workers:     cfg.EmbeddingWorkers,
+		Depth:       cfg.EmbeddingQueueDepth,
+		MaxAttempts: cfg.EmbeddingMaxAttempts,
+		BaseBackoff: cfg.EmbeddingRetryBase,
+		MaxBackoff:  cfg.EmbeddingRetryMax,
+		Log:         log,
+	})
+	dispatcher.SetRetryAfter(queue.RetryAfterFromError)
+
+	log.Info("embeddings enabled",
+		"source", name,
+		"model", cfg.EmbeddingModel,
+		"rpm", cfg.EmbeddingRPM,
+		"tpm", cfg.EmbeddingTPM,
+		"workers", cfg.EmbeddingWorkers,
+		"queue_depth", cfg.EmbeddingQueueDepth,
+		"truncate", cfg.EmbeddingTruncate,
+	)
+
+	service := owui.NewEmbeddingService(cfg.EmbeddingModel, func(ctx context.Context, req provider.EmbeddingRequest) ([]provider.EmbeddingResult, provider.EmbeddingUsage, error) {
+		// Estimate the token charge once, outside the retry loop, so every
+		// attempt is billed the same amount.
+		tokens := 0
+		for _, in := range req.Input {
+			tokens += owui.EstimateTokens(in)
+		}
+		req.Truncate = cfg.EmbeddingTruncate
+
+		var results []provider.EmbeddingResult
+		var usage provider.EmbeddingUsage
+		err := dispatcher.Submit(ctx, tokens, func(ctx context.Context) error {
+			var callErr error
+			results, usage, callErr = embed.Embed(ctx, req)
+			return callErr
+		})
+		if err != nil {
+			return nil, provider.EmbeddingUsage{}, err
+		}
+		return results, usage, nil
+	})
+
+	return service, dispatcher, nil
+}
+
 // registerSources is the single place a new upstream is added.
 func registerSources(r *provider.Registry) error {
 	if err := r.Register(tinyfish.Name, tinyfish.New); err != nil {
@@ -226,7 +331,7 @@ func registerSources(r *provider.Registry) error {
 	if err := r.Register(sensenova.Name, sensenova.New); err != nil {
 		return err
 	}
-	return nil
+	return r.Register(siliconflow.Name, siliconflow.New)
 }
 
 // loadEnvFile applies a .env file before configuration is read.

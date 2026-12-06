@@ -12,6 +12,8 @@
 //     are reported as 200 with an empty array and logged on this side.
 package owui
 
+import "encoding/json"
+
 // Image endpoint paths, appended to the base URL configured in Open WebUI.
 // They mirror the OpenAI images API so Open WebUI needs no special case.
 const (
@@ -127,4 +129,64 @@ type ImageModelInfoDetails struct {
 // ImageModelInfoList is the /model/info response envelope.
 type ImageModelInfoList struct {
 	Data []ImageModelInfo `json:"data"`
+}
+
+// EmbeddingPath and EmbeddingLegacyPath are the two routes the embeddings
+// endpoint answers on. OpenAI clients append /embeddings to their base URL, so a
+// base URL of http://gateway:8000/v1 produces the first and a base URL of
+// http://gateway:8000 produces the second. Serving both means either works.
+const (
+	EmbeddingPath       = "/v1/embeddings"
+	EmbeddingLegacyPath = "/embeddings"
+	// ModelsV1Path lists models under the /v1 prefix used by OpenAI clients.
+	ModelsV1Path = "/v1/models"
+)
+
+// EmbeddingRequest is the OpenAI embeddings request body.
+//
+// Input is decoded as raw JSON because it has three shapes: a string, an array
+// of strings, or an array of token arrays. Only the first two can be forwarded,
+// so the third is detected and rejected with a clear message.
+type EmbeddingRequest struct {
+	Model          string          `json:"model"`
+	Input          json.RawMessage `json:"input"`
+	EncodingFormat string          `json:"encoding_format"`
+	Dimensions     *int            `json:"dimensions"`
+	User           string          `json:"user"`
+}
+
+// EmbeddingResponse is the OpenAI embeddings response.
+type EmbeddingResponse struct {
+	Object string           `json:"object"`
+	Data   []EmbeddingDatum `json:"data"`
+	Model  string           `json:"model"`
+	Usage  EmbeddingUsage   `json:"usage"`
+}
+
+// EmbeddingDatum is one vector. Embedding holds floats when the caller asked
+// for float and a base64 string when it asked for base64, so it is typed as any.
+type EmbeddingDatum struct {
+	Object    string `json:"object"`
+	Index     int    `json:"index"`
+	Embedding any    `json:"embedding"`
+}
+
+// EmbeddingUsage is the OpenAI usage envelope. total_tokens is required by the
+// specification even though embedding has no completion tokens.
+type EmbeddingUsage struct {
+	PromptTokens int `json:"prompt_tokens"`
+	TotalTokens  int `json:"total_tokens"`
+}
+
+// ErrorResponse is the OpenAI error envelope, which Open WebUI understands and
+// displays to the user.
+type ErrorResponse struct {
+	Error ErrorDetail `json:"error"`
+}
+
+// ErrorDetail carries the message, category and status of a failed request.
+type ErrorDetail struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+	Code    int    `json:"code"`
 }

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -218,12 +219,114 @@ func TestLoadRejectsOversizedImageLimits(t *testing.T) {
 // A deployment may serve only one of the two feature sets, but not neither.
 func TestLoadRequiresAtLeastOneSource(t *testing.T) {
 	env(t, map[string]string{
-		"GATEWAY_SOURCES":       "",
-		"GATEWAY_IMAGE_SOURCES": "",
+		"GATEWAY_SOURCES":           "",
+		"GATEWAY_IMAGE_SOURCES":     "",
+		"GATEWAY_EMBEDDING_SOURCES": "",
 	})
 
 	if _, _, err := Load(); err == nil {
 		t.Fatal("expected an error when no source is configured")
+	}
+}
+
+// Embeddings can run on their own, so a vector-only deployment needs no search
+// or image configuration.
+func TestLoadAllowsEmbeddingOnlyDeployment(t *testing.T) {
+	env(t, map[string]string{
+		"GATEWAY_SOURCES":           "",
+		"GATEWAY_IMAGE_SOURCES":     "",
+		"GATEWAY_EMBEDDING_SOURCES": "siliconflow",
+	})
+
+	cfg, _, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.EmbeddingSources) != 1 || cfg.EmbeddingSources[0] != "siliconflow" {
+		t.Fatalf("embedding sources = %v", cfg.EmbeddingSources)
+	}
+}
+
+func TestLoadEmbeddingDefaults(t *testing.T) {
+	env(t, map[string]string{"GATEWAY_EMBEDDING_SOURCES": "siliconflow"})
+
+	cfg, _, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.EmbeddingModel != "BAAI/bge-m3" {
+		t.Errorf("EmbeddingModel = %q", cfg.EmbeddingModel)
+	}
+	if cfg.EmbeddingRPM != 2000 || cfg.EmbeddingTPM != 500000 {
+		t.Errorf("budgets = %d/%d, want 2000/500000", cfg.EmbeddingRPM, cfg.EmbeddingTPM)
+	}
+	if cfg.EmbeddingWorkers != 8 || cfg.EmbeddingQueueDepth != 512 {
+		t.Errorf("workers/depth = %d/%d", cfg.EmbeddingWorkers, cfg.EmbeddingQueueDepth)
+	}
+	if cfg.EmbeddingMaxAttempts != 0 {
+		t.Errorf("EmbeddingMaxAttempts = %d, want 0 (unlimited)", cfg.EmbeddingMaxAttempts)
+	}
+	if cfg.EmbeddingMaxInputs != 0 || cfg.EmbeddingTruncate != "" {
+		t.Errorf("max inputs/truncate = %d/%q", cfg.EmbeddingMaxInputs, cfg.EmbeddingTruncate)
+	}
+}
+
+func TestLoadRejectsBadEmbeddingLimits(t *testing.T) {
+	cases := map[string]map[string]string{
+		"zero rpm":        {"GATEWAY_EMBEDDING_RPM": "0"},
+		"zero tpm":        {"GATEWAY_EMBEDDING_TPM": "0"},
+		"zero workers":    {"GATEWAY_EMBEDDING_WORKERS": "0"},
+		"zero depth":      {"GATEWAY_EMBEDDING_QUEUE_DEPTH": "0"},
+		"negative tries":  {"GATEWAY_EMBEDDING_MAX_ATTEMPTS": "-1"},
+		"zero timeout":    {"GATEWAY_EMBEDDING_TIMEOUT": "0"},
+		"negative inputs": {"GATEWAY_EMBEDDING_MAX_INPUTS": "-1"},
+		"retry max small": {
+			"GATEWAY_EMBEDDING_RETRY_BASE": "10s",
+			"GATEWAY_EMBEDDING_RETRY_MAX":  "1s",
+		},
+	}
+	for name, values := range cases {
+		t.Run(name, func(t *testing.T) {
+			values["GATEWAY_EMBEDDING_SOURCES"] = "siliconflow"
+			env(t, values)
+			if _, _, err := Load(); err == nil {
+				t.Fatal("expected a validation error")
+			}
+		})
+	}
+}
+
+func TestLoadRejectsBadEmbeddingTruncate(t *testing.T) {
+	env(t, map[string]string{
+		"GATEWAY_EMBEDDING_SOURCES":  "siliconflow",
+		"GATEWAY_EMBEDDING_TRUNCATE": "middle",
+	})
+	if _, _, err := Load(); err == nil {
+		t.Fatal("expected a validation error")
+	}
+}
+
+func TestLoadRejectsDuplicateEmbeddingSource(t *testing.T) {
+	env(t, map[string]string{
+		"GATEWAY_EMBEDDING_SOURCES": "siliconflow,siliconflow",
+	})
+	if _, _, err := Load(); err == nil {
+		t.Fatal("expected a validation error")
+	}
+}
+
+func TestDescribeIncludesEmbeddings(t *testing.T) {
+	env(t, map[string]string{"GATEWAY_EMBEDDING_SOURCES": "siliconflow"})
+
+	cfg, _, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	got := cfg.Describe()
+	for _, want := range []string{"embedding_sources=siliconflow", "embedding_model=BAAI/bge-m3", "embedding_rpm=2000"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("Describe missing %q:\n%s", want, got)
+		}
 	}
 }
 

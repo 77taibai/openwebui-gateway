@@ -44,6 +44,32 @@ type Config struct {
 	// list this connection's models.
 	ImageModels []string
 
+	// EmbeddingSources is the ordered list of upstreams serving embeddings.
+	// Empty disables the embeddings endpoints.
+	EmbeddingSources []string
+	// EmbeddingModel is the model advertised to clients and requested upstream.
+	EmbeddingModel string
+	// EmbeddingRPM and EmbeddingTPM are the shared per-minute budgets. The
+	// upstream applies them per account, not per key, so one limiter covers
+	// the whole key pool.
+	EmbeddingRPM int
+	EmbeddingTPM int
+	// EmbeddingWorkers bounds how many upstream calls run at once.
+	EmbeddingWorkers int
+	// EmbeddingQueueDepth bounds how many requests may wait.
+	EmbeddingQueueDepth int
+	// EmbeddingMaxAttempts caps retries; zero retries until the caller leaves.
+	EmbeddingMaxAttempts int
+	EmbeddingRetryBase   time.Duration
+	EmbeddingRetryMax    time.Duration
+	EmbeddingTimeout     time.Duration
+	// EmbeddingMaxInputs caps how many texts one request may carry; zero means
+	// no cap.
+	EmbeddingMaxInputs int
+	// EmbeddingTruncate forwards "left"/"right" so the upstream truncates
+	// over-long texts; empty leaves the behaviour to the upstream.
+	EmbeddingTruncate string
+
 	SearchTimeout time.Duration
 	FetchTimeout  time.Duration
 	ImageTimeout  time.Duration
@@ -67,29 +93,41 @@ func Load() (Config, *envx.Reader, error) {
 	r := envx.New()
 
 	cfg := Config{
-		ListenAddr:          r.String("GATEWAY_LISTEN_ADDR", ":8000"),
-		APIKeys:             r.JSONList("GATEWAY_API_KEY", nil, ","),
-		Sources:             r.List("GATEWAY_SOURCES", nil, ","),
-		Strategy:            Strategy(r.OneOf("GATEWAY_STRATEGY", string(StrategyPrimaryFallback), validStrategies...)),
-		ImageSources:        r.List("GATEWAY_IMAGE_SOURCES", nil, ","),
-		ImageModels:         r.List("GATEWAY_IMAGE_MODELS", nil, ","),
-		SearchTimeout:       r.Duration("GATEWAY_SEARCH_TIMEOUT", 15*time.Second),
-		FetchTimeout:        r.Duration("GATEWAY_FETCH_TIMEOUT", 60*time.Second),
-		ImageTimeout:        r.Duration("GATEWAY_IMAGE_TIMEOUT", 180*time.Second),
-		MaxBodyBytes:        int64(r.Int("GATEWAY_MAX_BODY_BYTES", 1<<20)),
-		MaxSearchCount:      r.Int("GATEWAY_MAX_SEARCH_COUNT", 20),
-		MaxResultsPerSource: r.Int("GATEWAY_MAX_RESULTS_PER_SOURCE", 0),
-		MaxFetchURLs:        r.Int("GATEWAY_MAX_FETCH_URLS", 50),
-		MaxSnippetChars:     r.Int("GATEWAY_MAX_SNIPPET_CHARS", 2000),
-		MaxImageBodyBytes:   int64(r.Int("GATEWAY_MAX_IMAGE_BODY_BYTES", 32<<20)),
-		MaxImageMemoryBytes: int64(r.Int("GATEWAY_MAX_IMAGE_MEMORY_BYTES", 8<<20)),
-		MaxImageBytes:       int64(r.Int("GATEWAY_MAX_IMAGE_BYTES", 10<<20)),
-		MaxEditImages:       r.Int("GATEWAY_MAX_EDIT_IMAGES", 5),
-		LogLevel:            r.OneOf("GATEWAY_LOG_LEVEL", "warn", "debug", "info", "warn", "error"),
+		ListenAddr:           r.String("GATEWAY_LISTEN_ADDR", ":8000"),
+		APIKeys:              r.JSONList("GATEWAY_API_KEY", nil, ","),
+		Sources:              r.List("GATEWAY_SOURCES", nil, ","),
+		Strategy:             Strategy(r.OneOf("GATEWAY_STRATEGY", string(StrategyPrimaryFallback), validStrategies...)),
+		ImageSources:         r.List("GATEWAY_IMAGE_SOURCES", nil, ","),
+		ImageModels:          r.List("GATEWAY_IMAGE_MODELS", nil, ","),
+		EmbeddingSources:     r.List("GATEWAY_EMBEDDING_SOURCES", nil, ","),
+		EmbeddingModel:       r.String("GATEWAY_EMBEDDING_MODEL", "BAAI/bge-m3"),
+		EmbeddingRPM:         r.Int("GATEWAY_EMBEDDING_RPM", 2000),
+		EmbeddingTPM:         r.Int("GATEWAY_EMBEDDING_TPM", 500000),
+		EmbeddingWorkers:     r.Int("GATEWAY_EMBEDDING_WORKERS", 8),
+		EmbeddingQueueDepth:  r.Int("GATEWAY_EMBEDDING_QUEUE_DEPTH", 512),
+		EmbeddingMaxAttempts: r.Int("GATEWAY_EMBEDDING_MAX_ATTEMPTS", 0),
+		EmbeddingRetryBase:   r.Duration("GATEWAY_EMBEDDING_RETRY_BASE", time.Second),
+		EmbeddingRetryMax:    r.Duration("GATEWAY_EMBEDDING_RETRY_MAX", 30*time.Second),
+		EmbeddingTimeout:     r.Duration("GATEWAY_EMBEDDING_TIMEOUT", 60*time.Second),
+		EmbeddingMaxInputs:   r.Int("GATEWAY_EMBEDDING_MAX_INPUTS", 0),
+		EmbeddingTruncate:    r.OneOf("GATEWAY_EMBEDDING_TRUNCATE", "", "", "left", "right"),
+		SearchTimeout:        r.Duration("GATEWAY_SEARCH_TIMEOUT", 15*time.Second),
+		FetchTimeout:         r.Duration("GATEWAY_FETCH_TIMEOUT", 60*time.Second),
+		ImageTimeout:         r.Duration("GATEWAY_IMAGE_TIMEOUT", 180*time.Second),
+		MaxBodyBytes:         int64(r.Int("GATEWAY_MAX_BODY_BYTES", 1<<20)),
+		MaxSearchCount:       r.Int("GATEWAY_MAX_SEARCH_COUNT", 20),
+		MaxResultsPerSource:  r.Int("GATEWAY_MAX_RESULTS_PER_SOURCE", 0),
+		MaxFetchURLs:         r.Int("GATEWAY_MAX_FETCH_URLS", 50),
+		MaxSnippetChars:      r.Int("GATEWAY_MAX_SNIPPET_CHARS", 2000),
+		MaxImageBodyBytes:    int64(r.Int("GATEWAY_MAX_IMAGE_BODY_BYTES", 32<<20)),
+		MaxImageMemoryBytes:  int64(r.Int("GATEWAY_MAX_IMAGE_MEMORY_BYTES", 8<<20)),
+		MaxImageBytes:        int64(r.Int("GATEWAY_MAX_IMAGE_BYTES", 10<<20)),
+		MaxEditImages:        r.Int("GATEWAY_MAX_EDIT_IMAGES", 5),
+		LogLevel:             r.OneOf("GATEWAY_LOG_LEVEL", "warn", "debug", "info", "warn", "error"),
 	}
 
-	if len(cfg.Sources) == 0 && len(cfg.ImageSources) == 0 {
-		r.Addf("GATEWAY_SOURCES and GATEWAY_IMAGE_SOURCES cannot both be empty")
+	if len(cfg.Sources) == 0 && len(cfg.ImageSources) == 0 && len(cfg.EmbeddingSources) == 0 {
+		r.Addf("GATEWAY_SOURCES, GATEWAY_IMAGE_SOURCES and GATEWAY_EMBEDDING_SOURCES cannot all be empty")
 	}
 	if dup := duplicate(cfg.Sources); dup != "" {
 		r.Addf("GATEWAY_SOURCES lists %q more than once", dup)
@@ -142,6 +180,39 @@ func Load() (Config, *envx.Reader, error) {
 	}
 	if len(cfg.ImageSources) > 0 && len(cfg.ImageModels) == 0 {
 		r.Addf("GATEWAY_IMAGE_MODELS must list at least one model when GATEWAY_IMAGE_SOURCES is set")
+	}
+	if dup := duplicate(cfg.EmbeddingSources); dup != "" {
+		r.Addf("GATEWAY_EMBEDDING_SOURCES lists %q more than once", dup)
+	}
+	if cfg.EmbeddingModel == "" {
+		r.Addf("GATEWAY_EMBEDDING_MODEL must not be empty")
+	}
+	if cfg.EmbeddingRPM <= 0 {
+		r.Addf("GATEWAY_EMBEDDING_RPM must be positive")
+	}
+	if cfg.EmbeddingTPM <= 0 {
+		r.Addf("GATEWAY_EMBEDDING_TPM must be positive")
+	}
+	if cfg.EmbeddingWorkers <= 0 {
+		r.Addf("GATEWAY_EMBEDDING_WORKERS must be positive")
+	}
+	if cfg.EmbeddingQueueDepth <= 0 {
+		r.Addf("GATEWAY_EMBEDDING_QUEUE_DEPTH must be positive")
+	}
+	if cfg.EmbeddingMaxAttempts < 0 {
+		r.Addf("GATEWAY_EMBEDDING_MAX_ATTEMPTS must not be negative")
+	}
+	if cfg.EmbeddingRetryBase <= 0 {
+		r.Addf("GATEWAY_EMBEDDING_RETRY_BASE must be positive")
+	}
+	if cfg.EmbeddingRetryMax < cfg.EmbeddingRetryBase {
+		r.Addf("GATEWAY_EMBEDDING_RETRY_MAX must not be smaller than GATEWAY_EMBEDDING_RETRY_BASE")
+	}
+	if cfg.EmbeddingTimeout <= 0 {
+		r.Addf("GATEWAY_EMBEDDING_TIMEOUT must be positive")
+	}
+	if cfg.EmbeddingMaxInputs < 0 {
+		r.Addf("GATEWAY_EMBEDDING_MAX_INPUTS must not be negative")
 	}
 
 	return cfg, r, r.Err()
@@ -253,6 +324,10 @@ const (
 	SearchPath = "/search"
 	FetchPath  = "/fetch"
 	HealthPath = "/healthz"
+	// EmbeddingPath is the OpenAI-compatible embeddings route. The legacy
+	// /embeddings path is registered alongside it so a base URL with or
+	// without the /v1 suffix both work.
+	EmbeddingPath = "/v1/embeddings"
 )
 
 // Describe renders the effective configuration with secrets masked, for the
@@ -263,10 +338,13 @@ func (c Config) Describe() string {
 		auth = fmt.Sprintf("bearer(%d keys)", len(c.APIKeys))
 	}
 	return fmt.Sprintf(
-		"listen=%s sources=%s strategy=%s auth=%s paths=%s,%s,%s search_timeout=%s fetch_timeout=%s max_search_count=%d max_fetch_urls=%d image_sources=%s image_models=%s image_timeout=%s log_level=%s",
+		"listen=%s sources=%s strategy=%s auth=%s paths=%s,%s,%s search_timeout=%s fetch_timeout=%s max_search_count=%d max_fetch_urls=%d image_sources=%s image_models=%s image_timeout=%s embedding_sources=%s embedding_model=%s embedding_rpm=%d embedding_tpm=%d embedding_workers=%d embedding_queue_depth=%d embedding_truncate=%s log_level=%s",
 		c.ListenAddr, strings.Join(c.Sources, "+"), c.Strategy, auth,
 		SearchPath, FetchPath, HealthPath,
 		c.SearchTimeout, c.FetchTimeout, c.MaxSearchCount, c.MaxFetchURLs,
-		strings.Join(c.ImageSources, "+"), strings.Join(c.ImageModels, "+"), c.ImageTimeout, c.LogLevel,
+		strings.Join(c.ImageSources, "+"), strings.Join(c.ImageModels, "+"), c.ImageTimeout,
+		strings.Join(c.EmbeddingSources, "+"), c.EmbeddingModel, c.EmbeddingRPM, c.EmbeddingTPM,
+		c.EmbeddingWorkers, c.EmbeddingQueueDepth, c.EmbeddingTruncate,
+		c.LogLevel,
 	)
 }

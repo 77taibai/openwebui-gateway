@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // Handler serves the two endpoints Open WebUI calls.
@@ -44,6 +45,9 @@ type Options struct {
 	// ImageModels is the model list advertised on /models and /model/info.
 	// Empty disables those endpoints.
 	ImageModels []string
+	// MaxEmbeddingInputs caps how many texts one embeddings request may carry.
+	// Zero means no cap.
+	MaxEmbeddingInputs int
 	// ImagePrefix is prepended to the image paths, so one process can serve
 	// search and images from separate URL trees if a deployment needs it.
 	ImagePrefix string
@@ -52,12 +56,15 @@ type Options struct {
 
 // Handler is the Open WebUI protocol adapter.
 type Handler struct {
-	searcher Searcher
-	fetcher  Fetcher
-	images   *ImageService
-	opts     Options
-	keys     []string
-	log      *slog.Logger
+	searcher   Searcher
+	fetcher    Fetcher
+	images     *ImageService
+	embedder   Embedder
+	embedModel string
+	created    int64
+	opts       Options
+	keys       []string
+	log        *slog.Logger
 }
 
 // NewHandler builds a handler. Either dependency may be nil when that endpoint
@@ -82,7 +89,14 @@ func NewHandler(searcher Searcher, fetcher Fetcher, opts Options) *Handler {
 	if opts.MaxEditImages <= 0 {
 		opts.MaxEditImages = 5
 	}
-	return &Handler{searcher: searcher, fetcher: fetcher, opts: opts, keys: dedupeKeys(opts.APIKeys), log: log}
+	return &Handler{
+		searcher: searcher,
+		fetcher:  fetcher,
+		opts:     opts,
+		keys:     dedupeKeys(opts.APIKeys),
+		log:      log,
+		created:  time.Now().Unix(),
+	}
 }
 
 // WithImages enables the image endpoints. Passing nil leaves them disabled,

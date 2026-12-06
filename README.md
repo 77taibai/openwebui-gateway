@@ -5,6 +5,7 @@
 - **联网搜索**（`external` web search）—— 当前实现 [TinyFish](https://docs.tinyfish.ai/)（TinySearch + TinyFetch）。
 - **网页读取**（`external` web loader）—— 同上。
 - **图片生成 / 图片修改**（OpenAI 兼容图片接口）—— 当前实现 [SenseNova 日日新](https://platform.sensenova.cn/doc)。
+- **向量化**（OpenAI 兼容 embeddings 接口）—— 当前实现 [硅基流动 SiliconFlow](https://docs.siliconflow.cn/docs/api/embeddings-post)，模型固定 `BAAI/bge-m3`，内置限流队列。
 
 形态是单个 Go 二进制，只做协议翻译：不缓存结果、不重排、不自动抓取正文、不改写图片。
 
@@ -16,6 +17,7 @@
 - [它做什么、不做什么](#它做什么不做什么)
 - [联网搜索接口](#联网搜索接口)
 - [图片接口](#图片接口)
+- [向量化接口](#向量化接口)
 - [配置](#配置)
 - [部署](#部署)
 - [扩展新的上游](#扩展新的上游)
@@ -27,7 +29,10 @@
 
 ```bash
 cp .env.example .env
-# 编辑 .env，至少填 GATEWAY_IMAGE_SOURCES / GATEWAY_IMAGE_MODELS 与 SENSENOVA_API_KEY
+# 编辑 .env：搜索要填 GATEWAY_SOURCES + TINYFISH_API_KEY，
+# 图片要填 GATEWAY_IMAGE_SOURCES + GATEWAY_IMAGE_MODELS + SENSENOVA_API_KEY，
+# 向量化要填 GATEWAY_EMBEDDING_SOURCES + SILICONFLOW_API_KEY。
+# 三类能力互相独立，可以只开其中一类。
 go run ./cmd/gateway
 ```
 
@@ -53,6 +58,7 @@ go build -o gateway.exe ./cmd/gateway
 - 把 Open WebUI 的批量读取请求翻译成上游抓取调用，按上游单次数量限制切分批次。
 - 把 Open WebUI 的 OpenAI 兼容图片请求翻译成 SenseNova 的 JSON 图片接口，包括把 multipart 的参考图转成 SenseNova 要求的 data URL / 公网 URL。
 - 在配置了多个上游时按策略路由，失败自动降级到下一个。
+- 把 OpenAI 兼容的向量化请求转发给硅基流动，并用队列 + 令牌桶把上游调用压在账户限流之内，遇到 429 自动退避重试。
 - 搜索/读取失败返回 `200` + `[]`，让一次上游故障只影响这一次请求；图片失败返回真实错误码与上游原因，因为 Open WebUI 会把图片错误直接展示给用户。
 
 **不做：**
@@ -61,6 +67,8 @@ go build -o gateway.exe ./cmd/gateway
 - 不在搜索阶段抓取正文（正文由 Open WebUI 通过 `/fetch` 单独请求）。
 - 不解析或改写页面内容，`page_content` 就是上游返回的文本。
 - 不把 SenseNova 返回的 24 小时临时链接转存到自己的存储。
+- 向量化不做跨请求合批：合批需要精确 token 计数才能安全凑满 TPM，而精确计数要引入 bge-m3 的词表；在 2000 RPM 档位下收益不足以抵消延迟与复杂度。
+- 向量化不做静默截断：超长文本交由上游判定，需要截断时由运维显式开启 `GATEWAY_EMBEDDING_TRUNCATE`。
 
 ---
 
@@ -122,6 +130,101 @@ Open WebUI 对响应格式的校验很严格，且失败时的表现是「静默
 ```bash
 /gateway -healthcheck   # /healthz 返回 200 时退出码 0，否则 1
 ```
+
+---
+
+## 向量化接口
+
+向量化接口是 **OpenAI 兼容** 的，路径与 OpenAI embeddings API 一致，因此 Open WebUI 只需按 OpenAI 连接配置。上游固定为硅基流动，模型固定 `BAAI/bge-m3`（1024 维，单条上下文 8192 tokens）。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/v1/embeddings` | 主路径，OpenAI 规范 |
+| `POST` | `/embeddings` | 兼容 base URL 不带 `/v1` 的客户端 |
+| `GET` | `/v1/models` | 模型发现，返回 `BAAI/bge-m3` |
+
+### 在 Open WebUI 中配置
+
+**Admin Panel → Settings → Documents → Embedding** 新增一个 OpenAI 连接：
+
+| 字段 | 值 |
+| --- | --- |
+| 引擎 | `OpenAI` |
+| Base URL | `http://gateway:8000/v1`（也可以填 `http://gateway:8000`，两条路径都提供） |
+| API Key | 与 `GATEWAY_API_KEY` 相同 |
+| 模型 | `BAAI/bge-m3` |
+
+### 请求与响应
+
+请求体就是 OpenAI 规范，`input` 支持字符串与字符串数组：
+
+```json
+{ "model": "BAAI/bge-m3", "input": ["第一段", "第二段"], "encoding_format": "float" }
+```
+
+响应：
+
+```json
+{
+  "object": "list",
+  "model": "BAAI/bge-m3",
+  "data": [
+    { "object": "embedding", "index": 0, "embedding": [0.01, -0.02, "..."] },
+    { "object": "embedding", "index": 1, "embedding": [0.03, 0.04, "..."] }
+  ],
+  "usage": { "prompt_tokens": 12, "total_tokens": 12 }
+}
+```
+
+网关与上游的差异由本程序消化：
+
+| 项目 | 行为 |
+| --- | --- |
+| `model` | 一律改写为 `GATEWAY_EMBEDDING_MODEL`（默认 `BAAI/bge-m3`），忽略客户端传值 |
+| `dimensions` | 丢弃。bge-m3 固定 1024 维，该参数只对 Qwen3 系列有效 |
+| `encoding_format` | 接受 `float` / `base64`。上游始终按 `float` 请求，`base64` 由网关本地编码（小端 float32），不依赖上游实现细节 |
+| `input` 为 token 数组 | 返回 `400`。没有词表无法还原文本，转发没有意义 |
+| `input` 条数 | 无内置上限（上游中文手册未规定数组长度上限，实测 40 条正常）。可用 `GATEWAY_EMBEDDING_MAX_INPUTS` 加安全阀 |
+| 单条超长 | 交由上游判定，上游的 `400` 原样透传。需要自动截断时设 `GATEWAY_EMBEDDING_TRUNCATE=left\|right` |
+
+### 限流与队列
+
+硅基流动的限流是**账户级、按模型**计算的，不是按 API Key 计算，所以整个进程只有一个限流器，多个 Key 共享同一份预算。
+
+```
+客户端 → FIFO 队列（深度 GATEWAY_EMBEDDING_QUEUE_DEPTH）
+       → 固定 worker 池（GATEWAY_EMBEDDING_WORKERS）
+       → 令牌桶（RPM + TPM 双桶）
+       → 上游
+```
+
+行为：
+
+- 队列满时新的请求**阻塞等待**，不丢弃、不返回 429。
+- 单个请求**没有总等待预算**：一直排队/重试，直到客户端断开连接。
+- 上游返回 `429` / `5xx` / 网络错误时退避重试，退避从 `GATEWAY_EMBEDDING_RETRY_BASE` 指数增长到 `GATEWAY_EMBEDDING_RETRY_MAX`，带 ±20% 抖动。
+- 退避是**全局生效**的：一次 429 会暂停所有 worker，避免各自重试形成二次冲击。
+- 上游若返回 `Retry-After`，优先采用它。
+- `400` 等请求本身的错误不重试，直接透传给客户端。
+- `401`/`403` 会切换到 Key 池里的下一个 Key；`429` 不会（账户级限流换 Key 无效）。
+
+已实测：`RPM=6` 时连发 8 个请求，前 6 个立即返回，第 7、8 个分别等待约 9s、19s 后成功，全部 `200`。
+
+### 错误响应
+
+向量化失败会返回真实的 HTTP 状态码与 OpenAI 错误信封，因为 OpenAI 客户端会据此重试或展示原因：
+
+```json
+{ "error": { "message": "TPM limit reached", "type": "rate_limit_error", "code": 429 } }
+```
+
+| 状态码 | 场景 |
+| --- | --- |
+| `400` | 请求体非法、`input` 为空、token 数组输入、上游拒绝该输入（如超长） |
+| `401` | 入站鉴权失败 |
+| `429` | 上游持续限流且 `GATEWAY_EMBEDDING_MAX_ATTEMPTS` 用尽 |
+| `502` | 上游返回不可重试的错误 |
+| `503` | 未配置 `GATEWAY_EMBEDDING_SOURCES` |
 
 ---
 
@@ -203,6 +306,18 @@ Open WebUI 按 OpenAI 规范发请求，SenseNova 与之有三处不同，由网
 | `GATEWAY_SOURCES` | 空 | 搜索/读取来源列表，逗号分隔，顺序即优先级；留空则只提供图片 |
 | `GATEWAY_IMAGE_SOURCES` | 空 | 图片来源列表；留空则关闭图片接口 |
 | `GATEWAY_IMAGE_MODELS` | 空 | `/models` 与 `/model/info` 暴露的模型 id；配置了图片来源时必填 |
+| `GATEWAY_EMBEDDING_SOURCES` | 空 | 向量化来源，只接受一个值（`siliconflow`）；留空则关闭向量化接口 |
+| `GATEWAY_EMBEDDING_MODEL` | `BAAI/bge-m3` | 对外暴露并向上游请求的模型 id |
+| `GATEWAY_EMBEDDING_RPM` | `2000` | 全局每分钟请求预算 |
+| `GATEWAY_EMBEDDING_TPM` | `500000` | 全局每分钟 token 预算 |
+| `GATEWAY_EMBEDDING_WORKERS` | `8` | 上游并发 worker 数 |
+| `GATEWAY_EMBEDDING_QUEUE_DEPTH` | `512` | 队列深度，满时入队阻塞 |
+| `GATEWAY_EMBEDDING_MAX_ATTEMPTS` | `0` | 单请求最多尝试次数，`0` 为不限（直到客户端断开） |
+| `GATEWAY_EMBEDDING_RETRY_BASE` | `1s` | 退避基数 |
+| `GATEWAY_EMBEDDING_RETRY_MAX` | `30s` | 退避上限 |
+| `GATEWAY_EMBEDDING_TIMEOUT` | `60s` | 单次上游 HTTP 预算 |
+| `GATEWAY_EMBEDDING_MAX_INPUTS` | `0` | 单请求 input 条数上限，`0` 为不限 |
+| `GATEWAY_EMBEDDING_TRUNCATE` | 空 | `left` / `right` / 空；交给上游截断超长文本 |
 | `GATEWAY_STRATEGY` | `primary_fallback` | `primary_fallback` 或 `random` |
 | `GATEWAY_SEARCH_TIMEOUT` | `15s` | 单个来源的搜索预算 |
 | `GATEWAY_FETCH_TIMEOUT` | `60s` | 单个来源的读取预算 |
@@ -218,9 +333,7 @@ Open WebUI 按 OpenAI 规范发请求，SenseNova 与之有三处不同，由网
 | `GATEWAY_MAX_EDIT_IMAGES` | `5` | 单次修改转发的参考图上限 |
 | `GATEWAY_LOG_LEVEL` | `warn` | `debug` / `info` / `warn` / `error` |
 
-`GATEWAY_SOURCES` 与 `GATEWAY_IMAGE_SOURCES` 不能同时为空；同一来源可同时出现在两者中，各取所需的能力。
-
-### 路由策略
+`GATEWAY_SOURCES`、`GATEWAY_IMAGE_SOURCES` 与 `GATEWAY_EMBEDDING_SOURCES` 不能同时为空；同一来源可同时出现在多个列表中，各取所需的能力。### 路由策略
 
 | 值 | 行为 |
 | --- | --- |
@@ -259,6 +372,15 @@ Open WebUI 按 OpenAI 规范发请求，SenseNova 与之有三处不同，由网
 | `SENSENOVA_IMAGE_SELF_CORRECTION` | `true` | 文字自修正（仅生成） |
 | `SENSENOVA_IMAGE_TIMEOUT` | `180s` | 单次上游 HTTP 超时 |
 
+### SiliconFlow 变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `SILICONFLOW_API_KEY` | — | 必需，逗号分隔可配多个。账户级限流下多 Key 不增加吞吐，只在某个 Key 失效时切换 |
+| `SILICONFLOW_EMBEDDING_MODEL` | `BAAI/bge-m3` | 上游模型，应与 `GATEWAY_EMBEDDING_MODEL` 一致 |
+| `SILICONFLOW_EMBEDDING_TRUNCATE` | 空 | `left` / `right` / 空 |
+| `SILICONFLOW_EMBEDDING_TIMEOUT` | `60s` | 单次上游 HTTP 超时 |
+
 ### Key 池行为
 
 所有上游共用同一套规则（`internal/keypool`）：
@@ -269,6 +391,8 @@ Open WebUI 按 OpenAI 规范发请求，SenseNova 与之有三处不同，由网
 - 瞬时传输错误先对同一个 key 重试最多 2 次，再考虑换 key。
 - 调用方自身超时（`context.DeadlineExceeded`）不重试。
 
+向量化（SiliconFlow）例外：`429` 是**账户级**限流，换 Key 无效，所以只对 `401`/`402`/`403` 换 Key，`429` 交给队列统一退避。
+
 ### 固定值
 
 | 项目 | 固定值 |
@@ -278,6 +402,8 @@ Open WebUI 按 OpenAI 规范发请求，SenseNova 与之有三处不同，由网
 | TinySearch 端点 | `https://api.search.tinyfish.ai` |
 | TinyFetch 端点 | `https://api.fetch.tinyfish.ai` |
 | SenseNova 端点 | `https://token.sensenova.cn` |
+| 向量化路径 | `/v1/embeddings`（兼容 `/embeddings`）、`/v1/models` |
+| SiliconFlow 端点 | `https://api.siliconflow.cn/v1/embeddings` |
 
 端点固定避免了把 API Key 误发到未知主机。需要走代理时用标准的 `HTTP_PROXY` / `HTTPS_PROXY`。
 
@@ -303,6 +429,16 @@ docker run --rm -p 8000:8000 \
   ghcr.io/77taibai/openwebui-gateway:latest
 ```
 
+只跑向量化时，`GATEWAY_SOURCES` 与 `GATEWAY_IMAGE_SOURCES` 都可以留空：
+
+```bash
+docker run --rm -p 8000:8000 \
+  -e GATEWAY_API_KEY=change-me \
+  -e GATEWAY_EMBEDDING_SOURCES=siliconflow \
+  -e SILICONFLOW_API_KEY=your-siliconflow-key \
+  ghcr.io/77taibai/openwebui-gateway:latest
+```
+
 镜像基于 distroless，以非 root 用户运行，内置 CA 证书。镜像自带 `HEALTHCHECK`，compose 里也可以显式覆盖：
 
 ```yaml
@@ -316,8 +452,10 @@ services:
       GATEWAY_SOURCES: tinyfish
       GATEWAY_IMAGE_SOURCES: sensenova
       GATEWAY_IMAGE_MODELS: sensenova-u1.6-lite
+      GATEWAY_EMBEDDING_SOURCES: siliconflow
       TINYFISH_API_KEY: your-tinyfish-key
       SENSENOVA_API_KEY: your-sensenova-key
+      SILICONFLOW_API_KEY: your-siliconflow-key
     healthcheck:
       test: ["CMD", "/gateway", "-healthcheck"]
       interval: 30s
@@ -333,16 +471,21 @@ services:
 ## 扩展新的上游
 
 1. 新建 `internal/provider/<name>/`。
-2. 实现 `provider.Searcher` / `Fetcher` / `ImageGenerator` / `ImageEditor` 中需要的接口。配置通过 `provider.Env` 读取，键名不带前缀：写 `API_KEY` 即读 `<NAME>_API_KEY`。
+2. 实现 `provider.Searcher` / `Fetcher` / `ImageGenerator` / `ImageEditor` / `Embedder` 中需要的接口。配置通过 `provider.Env` 读取，键名不带前缀：写 `API_KEY` 即读 `<NAME>_API_KEY`。
 3. 在 [cmd/gateway/main.go](cmd/gateway/main.go) 的 `registerSources` 注册。
 4. 把名字加入 `GATEWAY_SOURCES` 或 `GATEWAY_IMAGE_SOURCES`。
+
+向量化目前只接受单个来源：上游限流是账户级的，配置多个来源只会让同一个预算被重复计算，因此 `GATEWAY_EMBEDDING_SOURCES` 多于一个会启动失败。
 
 ```go
 func registerSources(r *provider.Registry) error {
 	if err := r.Register(tinyfish.Name, tinyfish.New); err != nil {
 		return err
 	}
-	return r.Register(sensenova.Name, sensenova.New)
+	if err := r.Register(sensenova.Name, sensenova.New); err != nil {
+		return err
+	}
+	return r.Register(siliconflow.Name, siliconflow.New)
 }
 ```
 
